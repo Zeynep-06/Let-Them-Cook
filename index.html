@@ -5,7 +5,38 @@
   <title>MR Cooking - Hamburger Edition</title>
   <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
   <script>
-    // 1. Komponente zur Steuerung von VR vs. AR
+    window.GameState = {
+      startTime: Date.now(),
+      tomatoCut: false,
+      pattyState: 'raw', // 'raw' | 'cooked' | 'burned'
+      burgerStack: [],   // Reihenfolge der gestapelten Zutaten auf dem Teller
+      finished: false
+    };
+
+    // Hilfsfunktion: Aktualisiert das räumliche UI-Panel
+    function updateUI() {
+      const stepText = document.querySelector('#step-text');
+      const timerText = document.querySelector('#timer-text');
+      if (!stepText || !timerText || window.GameState.finished) return;
+
+      const stackedCount = window.GameState.burgerStack.length;
+
+      if (!window.GameState.tomatoCut) {
+        stepText.setAttribute('value', 'Schritt 1: Schneide die Tomate\n(Messer greifen & zur Tomate bewegen)');
+      } else if (window.GameState.pattyState === 'raw') {
+        stepText.setAttribute('value', 'Schritt 2: Patty in der Pfanne braten\n(ca. 5 Sek. braten, nicht anbrennen lassen!)');
+      } else if (stackedCount < 4) {
+        stepText.setAttribute('value', 'Schritt 3: Burger auf dem Teller stapeln!\nReihenfolge: Boden -> Patty -> Tomate -> Deckel');
+      }
+
+      const elapsed = Math.floor((Date.now() - window.GameState.startTime) / 1000);
+      timerText.setAttribute('value', `Gestapelt: ${stackedCount}/4 | Patty: ${window.GameState.pattyState.toUpperCase()} | Zeit: ${elapsed}s`);
+    }
+
+    // Timer-Aktualisierung jede Sekunde
+    setInterval(updateUI, 1000);
+
+    // 1. Steuerung von VR vs. AR
     AFRAME.registerComponent('xr-mode-manager', {
       init: function () {
         const vrEnv = document.querySelector('#vr-environment');
@@ -14,12 +45,10 @@
 
         this.el.addEventListener('enter-vr', () => {
           if (this.el.is('ar-mode')) {
-            // AR-Modus: Virtuellen Raum ausblenden, Platzierung per Hit-Test aktivieren
             vrEnv.setAttribute('visible', false);
             kitchenStation.setAttribute('visible', false);
             reticle.setAttribute('visible', true);
           } else {
-            // VR-Modus: Gesamte Küche anzeigen
             vrEnv.setAttribute('visible', true);
             kitchenStation.setAttribute('visible', true);
             kitchenStation.setAttribute('position', '0 0.8 -1.0');
@@ -36,37 +65,334 @@
       }
     });
 
-    // 2. Einfache Greif-Komponente für Zutaten & Messer
-    AFRAME.registerComponent('grabbable', {
+    // 2. Direkter 3D-Drag-Manager für PC-Maus (inkl. Snap auf Teller beim Loslassen)
+    AFRAME.registerComponent('desktop-drag-manager', {
       init: function () {
-        this.grabbedBy = null;
-        this.el.addEventListener('mousedown', (evt) => {
-          // Funktioniert mit Maus, Laser-Controller und Pinch-Geste
-          this.grabbedBy = evt.detail.cursorEl;
-          if (this.grabbedBy) {
-            this.grabbedBy.object3D.attach(this.el.object3D);
+        this.draggedEl = null;
+        this.raycaster = new THREE.Raycaster();
+        this.mouseNDC = new THREE.Vector2();
+        this.targetWorldPos = new THREE.Vector3();
+        this.localPos = new THREE.Vector3();
+        this.dragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.92);
+
+        window.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0) return;
+          const camera = this.el.camera;
+          if (!camera) return;
+
+          this.mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
+          this.mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
+          this.raycaster.setFromCamera(this.mouseNDC, camera);
+
+          const grabbables = Array.from(document.querySelectorAll('[mr-grabbable]'))
+            .filter(el => el.getAttribute('visible') !== false && el.parentEl.getAttribute('visible') !== false);
+
+          const meshes = [];
+          grabbables.forEach(el => {
+            el.object3D.traverse(child => {
+              if (child.isMesh) {
+                child.userData.grabbableRoot = el;
+                meshes.push(child);
+              }
+            });
+          });
+
+          const hits = this.raycaster.intersectObjects(meshes, false);
+          if (hits.length > 0) {
+            e.stopImmediatePropagation();
+            this.draggedEl = hits[0].object.userData.grabbableRoot;
+            const cam = document.querySelector('a-camera');
+            if (cam) cam.setAttribute('look-controls', 'enabled', false);
+          }
+        }, true);
+
+        window.addEventListener('pointermove', (e) => {
+          if (!this.draggedEl) return;
+          const camera = this.el.camera;
+          if (!camera) return;
+
+          this.mouseNDC.x = (e.clientX / window.innerWidth) * 2 - 1;
+          this.mouseNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
+          this.raycaster.setFromCamera(this.mouseNDC, camera);
+
+          if (this.raycaster.ray.intersectPlane(this.dragPlane, this.targetWorldPos)) {
+            this.localPos.copy(this.targetWorldPos);
+            this.draggedEl.parentEl.object3D.worldToLocal(this.localPos);
+            this.draggedEl.object3D.position.copy(this.localPos);
           }
         });
 
-        window.addEventListener('mouseup', () => {
-          if (this.grabbedBy) {
-            const station = document.querySelector('#kitchen-station');
-            station.object3D.attach(this.el.object3D);
-            this.grabbedBy = null;
+        window.addEventListener('pointerup', () => {
+          if (this.draggedEl) {
+            // Prüfen, ob Zutat über dem Teller losgelassen wurde
+            checkPlateSnap(this.draggedEl);
+            this.draggedEl = null;
+            const cam = document.querySelector('a-camera');
+            if (cam) cam.setAttribute('look-controls', 'enabled', true);
           }
         });
       }
     });
+
+    // 3. XR-Greif-Komponente für Meta Quest Controller & Handtracking
+    AFRAME.registerComponent('mr-grabbable', {
+      init: function () {
+        this.grabbedBy = null;
+        this.targetWorldPos = new THREE.Vector3();
+        this.localPos = new THREE.Vector3();
+
+        this.el.addEventListener('mousedown', (evt) => {
+          if (evt.detail.cursorEl) {
+            this.grabbedBy = evt.detail.cursorEl;
+          }
+        });
+
+        this.el.addEventListener('mouseup', () => {
+          if (this.grabbedBy) {
+            checkPlateSnap(this.el);
+            this.grabbedBy = null;
+          }
+        });
+      },
+
+      tick: function () {
+        if (!this.grabbedBy) return;
+        this.grabbedBy.object3D.getWorldPosition(this.targetWorldPos);
+        this.localPos.copy(this.targetWorldPos);
+        this.el.parentEl.object3D.worldToLocal(this.localPos);
+        this.el.object3D.position.copy(this.localPos);
+      }
+    });
+
+    // 4. Schneide-Logik
+    AFRAME.registerComponent('mr-cuttable', {
+      init: function () {
+        this.knifePos = new THREE.Vector3();
+        this.tomatoPos = new THREE.Vector3();
+        this.isCut = false;
+      },
+
+      tick: function () {
+        if (this.isCut) return;
+
+        const knife = document.querySelector('#knife');
+        if (!knife) return;
+
+        knife.object3D.updateMatrixWorld();
+        this.el.object3D.updateMatrixWorld();
+
+        knife.object3D.getWorldPosition(this.knifePos);
+        this.el.object3D.getWorldPosition(this.tomatoPos);
+
+        const dx = this.knifePos.x - this.tomatoPos.x;
+        const dz = this.knifePos.z - this.tomatoPos.z;
+        const horizontalDist = Math.sqrt(dx * dx + dz * dz);
+        const verticalDist = Math.abs(this.knifePos.y - this.tomatoPos.y);
+
+        if (horizontalDist < 0.15 && verticalDist < 0.25) {
+          this.performCut();
+        }
+      },
+
+      performCut: function () {
+        this.isCut = true;
+        this.el.setAttribute('visible', false);
+
+        const slicesContainer = document.querySelector('#tomato-slices');
+        if (slicesContainer) {
+          slicesContainer.setAttribute('visible', true);
+          slicesContainer.querySelectorAll('.slice').forEach(slice => {
+            slice.setAttribute('mr-grabbable', '');
+            slice.classList.add('interactable');
+          });
+        }
+
+        window.GameState.tomatoCut = true;
+        updateUI();
+      }
+    });
+
+    // 5. Brat-Logik für das Patty
+    AFRAME.registerComponent('mr-cookable', {
+      init: function () {
+        this.pattyPos = new THREE.Vector3();
+        this.panPos = new THREE.Vector3();
+        this.cookTime = 0;
+        this.smokeTimer = 0;
+      },
+
+      tick: function (time, timeDelta) {
+        const pan = document.querySelector('#pan');
+        const barContainer = document.querySelector('#cook-bar-container');
+        const barFill = document.querySelector('#cook-bar-fill');
+        if (!pan) return;
+
+        pan.object3D.updateMatrixWorld();
+        this.el.object3D.updateMatrixWorld();
+
+        pan.object3D.getWorldPosition(this.panPos);
+        this.el.object3D.getWorldPosition(this.pattyPos);
+
+        const dx = this.pattyPos.x - this.panPos.x;
+        const dz = this.pattyPos.z - this.panPos.z;
+        const dist = Math.sqrt(dx * dx + dz * dz);
+
+        if (dist < 0.16) {
+          if (barContainer) barContainer.setAttribute('visible', true);
+          const dt = timeDelta / 1000;
+          this.cookTime += dt;
+          this.smokeTimer += dt;
+
+          if (this.smokeTimer > 0.4) {
+            this.smokeTimer = 0;
+            this.spawnSmoke();
+          }
+
+          const ratio = Math.min(this.cookTime / 5.0, 1.0);
+          if (barFill) {
+            barFill.setAttribute('scale', `${Math.max(ratio, 0.01)} 1 1`);
+            barFill.setAttribute('position', `${-0.15 + (0.15 * ratio)} 0 0.005`);
+          }
+
+          if (this.cookTime >= 4.0 && this.cookTime < 8.5 && window.GameState.pattyState !== 'cooked') {
+            window.GameState.pattyState = 'cooked';
+            this.el.setAttribute('color', '#5C3A21');
+            if (barFill) barFill.setAttribute('color', '#2EC4B6');
+            updateUI();
+          } else if (this.cookTime >= 8.5 && window.GameState.pattyState !== 'burned') {
+            window.GameState.pattyState = 'burned';
+            this.el.setAttribute('color', '#1A1A1A');
+            if (barFill) barFill.setAttribute('color', '#E63946');
+            updateUI();
+          }
+        }
+      },
+
+      spawnSmoke: function () {
+        const station = document.querySelector('#kitchen-station');
+        if (!station) return;
+
+        const puff = document.createElement('a-sphere');
+        const offsetX = -0.35 + (Math.random() - 0.5) * 0.1;
+        const offsetZ = (Math.random() - 0.5) * 0.1;
+        puff.setAttribute('position', `${offsetX} 0.08 ${offsetZ}`);
+        puff.setAttribute('radius', '0.02');
+        puff.setAttribute('color', '#CCCCCC');
+        puff.setAttribute('opacity', '0.6');
+        puff.setAttribute('animation', `property: position; to: ${offsetX} 0.35 ${offsetZ}; dur: 1200; easing: easeOutQuad`);
+        puff.setAttribute('animation__fade', 'property: opacity; to: 0; dur: 1200; easing: linear');
+
+        station.appendChild(puff);
+        setTimeout(() => {
+          if (puff.parentNode) puff.parentNode.removeChild(puff);
+        }, 1250);
+      }
+    });
+
+    // 6. Burger-Stapel-Logik & Endbewertung auf dem Teller
+    function checkPlateSnap(el) {
+      const ingredientType = el.getAttribute('data-ingredient');
+      if (!ingredientType || window.GameState.finished) return;
+
+      const plate = document.querySelector('#plate');
+      const station = document.querySelector('#kitchen-station');
+      if (!plate || !station) return;
+
+      const elWorldPos = new THREE.Vector3();
+      const plateWorldPos = new THREE.Vector3();
+      el.object3D.updateMatrixWorld();
+      plate.object3D.updateMatrixWorld();
+      el.object3D.getWorldPosition(elWorldPos);
+      plate.object3D.getWorldPosition(plateWorldPos);
+
+      const dx = elWorldPos.x - plateWorldPos.x;
+      const dz = elWorldPos.z - plateWorldPos.z;
+      const dist = Math.sqrt(dx * dx + dz * dz);
+
+      // Wenn innerhalb des Tellers (Radius 0.17m) losgelassen:
+      if (dist < 0.17) {
+        // Doppelte Zutat desselben Typs verhindern
+        if (window.GameState.burgerStack.includes(ingredientType)) return;
+
+        // Zutat sauber in den Container #kitchen-station verschieben (falls Tomatenscheibe aus #tomato-slices kommt)
+        if (el.parentEl !== station) {
+          station.appendChild(el);
+        }
+
+        // Stapelhöhe exakt berechnen (Teller-Oberkante = 0.045, jede Schicht +0.022)
+        const layerIndex = window.GameState.burgerStack.length;
+        const stackY = 0.055 + layerIndex * 0.022;
+
+        el.setAttribute('position', `0 ${stackY} 0.15`);
+        // Fixieren, damit der Burger stabil zusammenbleibt
+        el.removeAttribute('mr-grabbable');
+        el.classList.remove('interactable');
+
+        window.GameState.burgerStack.push(ingredientType);
+        updateUI();
+
+        // Wenn alle 4 Burger-Bestandteile auf dem Teller liegen -> Bewertung auslösen!
+        if (window.GameState.burgerStack.length === 4) {
+          evaluateBurger();
+        }
+      }
+    }
+
+    function evaluateBurger() {
+      window.GameState.finished = true;
+      const stack = window.GameState.burgerStack;
+      const idealOrder = ['bun-bottom', 'patty', 'tomato', 'bun-top'];
+
+      let score = 0;
+      let feedback = [];
+
+      // 1. Reihenfolge prüfen (max. 60 Punkte)
+      let orderMatches = 0;
+      for (let i = 0; i < 4; i++) {
+        if (stack[i] === idealOrder[i]) orderMatches++;
+      }
+      score += orderMatches * 15;
+      if (orderMatches === 4) {
+        feedback.push('Perfekte Reihenfolge (+60)');
+      } else {
+        feedback.push(`Reihenfolge ${orderMatches}/4 richtig (+${orderMatches * 15})`);
+      }
+
+      // 2. Garstufe des Pattys prüfen (max. 40 Punkte)
+      if (window.GameState.pattyState === 'cooked') {
+        score += 40;
+        feedback.push('Patty perfekt gebraten (+40)');
+      } else if (window.GameState.pattyState === 'burned') {
+        score += 10;
+        feedback.push('Patty leider verbrannt (+10)');
+      } else {
+        feedback.push('Patty war noch roh (+0)');
+      }
+
+      const elapsed = Math.floor((Date.now() - window.GameState.startTime) / 1000);
+      const stars = score >= 90 ? '*** (3/3 Sterne)' : score >= 60 ? '** (2/3 Sterne)' : '* (1/3 Stern)';
+
+      const stepText = document.querySelector('#step-text');
+      const timerText = document.querySelector('#timer-text');
+      const panelBg = document.querySelector('#ui-panel-bg');
+
+      if (panelBg) panelBg.setAttribute('color', '#2A9D8F');
+      if (stepText) {
+        stepText.setAttribute('value', `BURGER FERTIG! Bewertung: ${stars}\nPunkte: ${score}/100 | ${feedback.join(' | ')}`);
+      }
+      if (timerText) {
+        timerText.setAttribute('value', `Gesamtzeit: ${elapsed} Sekunden – Guten Appetit!`);
+      }
+    }
   </script>
 </head>
 <body>
   <a-scene
     xr-mode-manager
-    webxr="requiredFeatures: local-floor; optionalFeatures: hit-test, hand-tracking;"
-    cursor="rayOrigin: mouse"
-    raycaster="objects: .interactable">
+    desktop-drag-manager
+    webxr="requiredFeatures: local-floor; optionalFeatures: hit-test, hand-tracking;">
 
-    <!-- VR-Umgebung (wird in AR ausgeblendet) -->
+    <!-- VR-Umgebung -->
     <a-entity id="vr-environment">
       <a-sky color="#ECECEC"></a-sky>
       <a-plane rotation="-90 0 0" width="10" height="10" color="#7BC8A4"></a-plane>
@@ -79,28 +405,66 @@
     <!-- AR Hit-Test Zielmarkierung -->
     <a-ring id="ar-reticle" rotation="-90 0 0" radius-inner="0.08" radius-outer="0.1" color="#00FF00" visible="false"></a-ring>
 
-    <!-- Virtuelle Arbeitsfläche (Küche + UI) -->
+    <!-- Virtuelle Arbeitsfläche -->
     <a-entity id="kitchen-station" position="0 0.8 -1.0">
       <!-- Arbeitsplatte -->
       <a-box position="0 0 0" width="1.4" height="0.05" depth="0.8" color="#8B5A2B"></a-box>
 
-      <!-- Herdplatte & Pfanne -->
-      <a-cylinder position="-0.35 0.04 0" radius="0.18" height="0.03" color="#333333"></a-cylinder>
+      <!-- Herdplatte / Pfanne -->
+      <a-cylinder id="pan" position="-0.35 0.04 0" radius="0.18" height="0.03" color="#333333"></a-cylinder>
 
-      <!-- Schneidebrett & Tomate -->
-      <a-box position="0.35 0.035 0" width="0.35" height="0.02" depth="0.25" color="#D2B48C"></a-box>
-      <a-sphere id="tomato" class="interactable" grabbable position="0.35 0.09 0" radius="0.05" color="#E63946"></a-sphere>
+      <!-- 3D Garzeit-Fortschrittsbalken über der Pfanne -->
+      <a-entity id="cook-bar-container" position="-0.35 0.25 0" visible="false">
+        <a-plane width="0.32" height="0.05" color="#222222"></a-plane>
+        <a-plane id="cook-bar-fill" width="0.30" height="0.035" position="-0.15 0 0.005" scale="0.01 1 1" color="#FFB703"></a-plane>
+      </a-entity>
 
-      <!-- Teller für den fertigen Burger -->
+      <!-- Rohes Burger-Patty -->
+      <a-cylinder id="patty" class="interactable" mr-grabbable mr-cookable data-ingredient="patty"
+                  position="-0.55 0.05 0.22" radius="0.065" height="0.022" color="#D96B6B"></a-cylinder>
+
+      <!-- Burger-Brötchen (Unterseite & Oberseite) -->
+      <a-cylinder id="bun-bottom" class="interactable" mr-grabbable data-ingredient="bun-bottom"
+                  position="-0.18 0.045 0.24" radius="0.072" height="0.02" color="#E09F3E"></a-cylinder>
+
+      <a-sphere id="bun-top" class="interactable" mr-grabbable data-ingredient="bun-top"
+                position="0.18 0.045 0.24" radius="0.072" phi-length="360" theta-length="90" color="#E09F3E"></a-sphere>
+
+      <!-- Schneidebrett -->
+      <a-box id="cutting-board" position="0.35 0.035 0" width="0.38" height="0.02" depth="0.28" color="#D2B48C"></a-box>
+
+      <!-- Messer -->
+      <a-entity id="knife" class="interactable" mr-grabbable position="0.52 0.065 0.02">
+        <a-box id="knife-handle" class="interactable" position="0 0 0.08" width="0.035" height="0.035" depth="0.11" color="#2B2D42"></a-box>
+        <a-box id="knife-blade" class="interactable" position="0 0 -0.04" width="0.015" height="0.035" depth="0.14" color="#D9D9D9"></a-box>
+      </a-entity>
+
+      <!-- Ganze Tomate -->
+      <a-sphere id="tomato" mr-cuttable position="0.32 0.085 -0.02" radius="0.048" color="#E63946"></a-sphere>
+
+      <!-- 3 geschnittene Tomatenscheiben -->
+      <a-entity id="tomato-slices" position="0.32 0.052 -0.02" visible="false">
+        <a-cylinder class="slice" data-ingredient="tomato" position="-0.05 0 -0.02" radius="0.044" height="0.014" color="#E63946">
+          <a-cylinder position="0 0.001 0" radius="0.034" height="0.015" color="#FF758F"></a-cylinder>
+        </a-cylinder>
+        <a-cylinder class="slice" data-ingredient="tomato" position="0.02 0 0.03" radius="0.044" height="0.014" color="#E63946">
+          <a-cylinder position="0 0.001 0" radius="0.034" height="0.015" color="#FF758F"></a-cylinder>
+        </a-cylinder>
+        <a-cylinder class="slice" data-ingredient="tomato" position="0.06 0 -0.04" radius="0.044" height="0.014" color="#E63946">
+          <a-cylinder position="0 0.001 0" radius="0.034" height="0.015" color="#FF758F"></a-cylinder>
+        </a-cylinder>
+      </a-entity>
+
+      <!-- Teller -->
       <a-cylinder id="plate" position="0 0.035 0.15" radius="0.16" height="0.02" color="#FFFFFF"></a-cylinder>
 
       <!-- Räumliches UI-Panel -->
       <a-entity id="ui-panel" position="0 0.55 -0.35" rotation="15 0 0">
-        <a-plane width="0.9" height="0.45" color="#1D3557" opacity="0.9"></a-plane>
-        <a-text id="step-text" value="Schritt 1: Schneide die Tomate\n(Greife das Messer oder klicke die Tomate)"
-                align="center" width="0.8" position="0 0.05 0.01" color="#F1FAEE"></a-text>
-        <a-text id="timer-text" value="Zeit: 00:00 | Fortschritt: 0/4"
-                align="center" width="0.75" position="0 -0.14 0.01" color="#A8DADC"></a-text>
+        <a-plane id="ui-panel-bg" width="1.05" height="0.45" color="#1D3557" opacity="0.9"></a-plane>
+        <a-text id="step-text" value="Schritt 1: Schneide die Tomate\n(Messer greifen & zur Tomate bewegen)"
+                align="center" width="0.95" position="0 0.05 0.01" color="#F1FAEE"></a-text>
+        <a-text id="timer-text" value="Gestapelt: 0/4 | Patty: RAW | Zeit: 0s"
+                align="center" width="0.85" position="0 -0.14 0.01" color="#A8DADC"></a-text>
       </a-entity>
     </a-entity>
 
