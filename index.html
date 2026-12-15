@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <title>MR Cooking - Hamburger Edition</title>
+  <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+  <script>
+    // 1. Komponente zur Steuerung von VR vs. AR
+    AFRAME.registerComponent('xr-mode-manager', {
+      init: function () {
+        const vrEnv = document.querySelector('#vr-environment');
+        const kitchenStation = document.querySelector('#kitchen-station');
+        const reticle = document.querySelector('#ar-reticle');
+
+        this.el.addEventListener('enter-vr', () => {
+          if (this.el.is('ar-mode')) {
+            // AR-Modus: Virtuellen Raum ausblenden, Platzierung per Hit-Test aktivieren
+            vrEnv.setAttribute('visible', false);
+            kitchenStation.setAttribute('visible', false);
+            reticle.setAttribute('visible', true);
+          } else {
+            // VR-Modus: Gesamte Küche anzeigen
+            vrEnv.setAttribute('visible', true);
+            kitchenStation.setAttribute('visible', true);
+            kitchenStation.setAttribute('position', '0 0.8 -1.0');
+            reticle.setAttribute('visible', false);
+          }
+        });
+
+        this.el.addEventListener('exit-vr', () => {
+          vrEnv.setAttribute('visible', true);
+          kitchenStation.setAttribute('visible', true);
+          kitchenStation.setAttribute('position', '0 0.8 -1.0');
+          reticle.setAttribute('visible', false);
+        });
+      }
+    });
+
+    // 2. Einfache Greif-Komponente für Zutaten & Messer
+    AFRAME.registerComponent('grabbable', {
+      init: function () {
+        this.grabbedBy = null;
+        this.el.addEventListener('mousedown', (evt) => {
+          // Funktioniert mit Maus, Laser-Controller und Pinch-Geste
+          this.grabbedBy = evt.detail.cursorEl;
+          if (this.grabbedBy) {
+            this.grabbedBy.object3D.attach(this.el.object3D);
+          }
+        });
+
+        window.addEventListener('mouseup', () => {
+          if (this.grabbedBy) {
+            const station = document.querySelector('#kitchen-station');
+            station.object3D.attach(this.el.object3D);
+            this.grabbedBy = null;
+          }
+        });
+      }
+    });
+  </script>
+</head>
+<body>
+  <a-scene
+    xr-mode-manager
+    webxr="requiredFeatures: local-floor; optionalFeatures: hit-test, hand-tracking;"
+    cursor="rayOrigin: mouse"
+    raycaster="objects: .interactable">
+
+    <!-- VR-Umgebung (wird in AR ausgeblendet) -->
+    <a-entity id="vr-environment">
+      <a-sky color="#ECECEC"></a-sky>
+      <a-plane rotation="-90 0 0" width="10" height="10" color="#7BC8A4"></a-plane>
+    </a-entity>
+
+    <!-- Licht -->
+    <a-light type="ambient" intensity="0.6"></a-light>
+    <a-light type="directional" position="1 3 2" intensity="0.8" castShadow="true"></a-light>
+
+    <!-- AR Hit-Test Zielmarkierung -->
+    <a-ring id="ar-reticle" rotation="-90 0 0" radius-inner="0.08" radius-outer="0.1" color="#00FF00" visible="false"></a-ring>
+
+    <!-- Virtuelle Arbeitsfläche (Küche + UI) -->
+    <a-entity id="kitchen-station" position="0 0.8 -1.0">
+      <!-- Arbeitsplatte -->
+      <a-box position="0 0 0" width="1.4" height="0.05" depth="0.8" color="#8B5A2B"></a-box>
+
+      <!-- Herdplatte & Pfanne -->
+      <a-cylinder position="-0.35 0.04 0" radius="0.18" height="0.03" color="#333333"></a-cylinder>
+
+      <!-- Schneidebrett & Tomate -->
+      <a-box position="0.35 0.035 0" width="0.35" height="0.02" depth="0.25" color="#D2B48C"></a-box>
+      <a-sphere id="tomato" class="interactable" grabbable position="0.35 0.09 0" radius="0.05" color="#E63946"></a-sphere>
+
+      <!-- Teller für den fertigen Burger -->
+      <a-cylinder id="plate" position="0 0.035 0.15" radius="0.16" height="0.02" color="#FFFFFF"></a-cylinder>
+
+      <!-- Räumliches UI-Panel -->
+      <a-entity id="ui-panel" position="0 0.55 -0.35" rotation="15 0 0">
+        <a-plane width="0.9" height="0.45" color="#1D3557" opacity="0.9"></a-plane>
+        <a-text id="step-text" value="Schritt 1: Schneide die Tomate\n(Greife das Messer oder klicke die Tomate)"
+                align="center" width="0.8" position="0 0.05 0.01" color="#F1FAEE"></a-text>
+        <a-text id="timer-text" value="Zeit: 00:00 | Fortschritt: 0/4"
+                align="center" width="0.75" position="0 -0.14 0.01" color="#A8DADC"></a-text>
+      </a-entity>
+    </a-entity>
+
+    <!-- Kamera & Controller / Handtracking -->
+    <a-entity id="rig">
+      <a-camera position="0 1.6 0"></a-camera>
+      <a-entity laser-controls="hand: left" raycaster="objects: .interactable"></a-entity>
+      <a-entity laser-controls="hand: right" raycaster="objects: .interactable"></a-entity>
+      <a-entity hand-tracking-controls="hand: left"></a-entity>
+      <a-entity hand-tracking-controls="hand: right"></a-entity>
+    </a-entity>
+
+  </a-scene>
+</body>
+</html>
